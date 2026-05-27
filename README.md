@@ -23,10 +23,8 @@ python3 gateway
 |---|---|---|
 | `llm.base_url` | `LLM_BASE_URL` | API 地址 |
 | `llm.model` | `LLM_MODEL` | 模型名称 |
-| `llm.auth` | `LLM_AUTH` | Authorization 头 |
 | `proxy.host` | - | 监听地址 |
 | `proxy.port` | - | 监听端口 |
-| `proxy.log_dir` | `PROXY_LOG_DIR` | 日志目录（默认当前目录） |
 
 环境变量优先级高于配置文件。
 
@@ -36,8 +34,7 @@ python3 gateway
 
 针对 DeepSeek 等模型不自动给 `write_stdin` 的 `chars` 加 `\n` 的问题，代理会在转发前自动补齐。
 
-## test 目录
+## 作者说
 
-`test/chat.py` — 交互式终端，直接测试 API 而不经过 Codex CLI。
+国产主流的大模型按理都能通过配置completions api地址使用，目前亲测kimi-k2.6/qwen-3.7-max可以食用😌
 
-`test/play.py` — Codex 风格 PTY 会话管理的实验代码（`ProcessManager` + `ProcessEntry`）。
