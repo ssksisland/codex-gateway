@@ -1,0 +1,10 @@
+{
+    "llm": {
+        "base_url": "http://llmapi.bilibili.co/v1/chat/completions",
+        "model": "deepseek-v4-pro"
+    },
+    "proxy": {
+        "host": "127.0.0.1",
+        "port": 8089
+    }
+}

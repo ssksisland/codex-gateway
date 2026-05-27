@@ -1,0 +1,633 @@
+from flask import Flask, request, Response
+import requests
+import json
+import logging
+import os
+import re
+
+# ── 配置加载 ──────────────────────────────────────────────────────────
+
+def _load_config():
+    conf_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+    with open(conf_path) as f:
+        return json.load(f)
+
+_config = _load_config()
+
+TARGET_URL = os.environ.get("LLM_BASE_URL", _config["llm"]["base_url"])
+MODEL_NAME = os.environ.get("LLM_MODEL", _config["llm"]["model"])
+
+_proxy = _config.get("proxy", {})
+_log_dir = os.environ.get("PROXY_LOG_DIR") or os.path.dirname(os.path.abspath(__file__))
+_log_file = os.path.join(_log_dir, "proxy.log")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.FileHandler(_log_file, encoding="utf-8"),
+        logging.StreamHandler(),
+    ],
+)
+log = logging.getLogger(__name__)
+logging.getLogger("werkzeug").setLevel(logging.ERROR)
+logging.getLogger("urllib3").setLevel(logging.WARNING)
+
+app = Flask(__name__)
+
+TYPE_MAP = {
+    "input_text": "text",
+    "input_image": "image_url",
+    "output_text": "text",
+}
+
+
+def convert_content(content):
+    """Responses content → Chat Completions content"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        converted = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            t = part.get("type", "")
+            chat_type = TYPE_MAP.get(t)
+            if chat_type == "text":
+                converted.append({"type": "text", "text": part.get("text", "")})
+            elif chat_type == "image_url":
+                url = part.get("image_url", "")
+                converted.append({
+                    "type": "image_url",
+                    "image_url": {"url": url},
+                })
+        return converted if converted else ""
+    return str(content) if content else ""
+
+
+def convert_tools(tools):
+    """Responses API tools → Chat Completions tools. 跳过 web_search 等内置类型."""
+    chat_tools = []
+    for tool in tools:
+        if tool.get("type") == "function":
+            chat_tools.append({
+                "type": "function",
+                "function": {
+                    "name": tool["name"],
+                    "description": tool.get("description", ""),
+                    "parameters": tool.get("parameters", {}),
+                },
+            })
+        else:
+            log.info("跳过不支持的工具类型: %s", tool.get("type"))
+    return chat_tools
+
+
+def sse_event(data):
+    """OpenAI 格式: event: <type>\ndata: <json>\n\n"""
+    event_type = data["type"]
+    payload = json.dumps(data, ensure_ascii=False)
+    return f"event: {event_type}\ndata: {payload}\n\n".encode()
+
+
+def parse_tool_calls_xml(xml_str):
+    """解析 DeepSeek XML 工具调用，返回 [(tool_name, args_dict), ...]"""
+    m = re.search(r"<tool_calls>(.*)</tool_calls>", xml_str, re.DOTALL)
+    if not m:
+        return []
+    inner = m.group(1)
+    results = []
+    for tc_match in re.finditer(
+        r'<tool_call\s+name="([^"]+)"\s*>(.*?)</tool_call>',
+        inner, re.DOTALL,
+    ):
+        tool_name = tc_match.group(1)
+        json_str = tc_match.group(2).strip()
+        try:
+            args = json.loads(json_str)
+        except json.JSONDecodeError:
+            log.exception("tool_call JSON 解析失败: %s", json_str[:200])
+            args = {"_raw": json_str}
+        results.append((tool_name, args))
+        log.info("XML 解析到 tool_call: name=%s", tool_name)
+    return results
+
+
+def _fix_write_stdin_newline(name, args):
+    """DeepSeek 生成的 write_stdin chars 经常缺少尾部 \n，raw PTY 不会执行。"""
+    if name == "write_stdin":
+        chars = args.get("chars")
+        if isinstance(chars, str) and chars and not chars.endswith("\n"):
+            args["chars"] = chars + "\n"
+            log.info(">>> write_stdin 自动补全 \\n")
+
+
+def emit_text_response(item_id, content_parts, output_index=0):
+    """流式发送文本响应事件"""
+    yield sse_event({
+        "type": "response.output_item.added",
+        "output_index": output_index,
+        "item": {
+            "id": item_id,
+            "object": "response.output_item",
+            "type": "message",
+            "role": "assistant",
+            "status": "in_progress",
+            "content": [],
+        },
+    })
+    yield sse_event({
+        "type": "response.content_part.added",
+        "item_id": item_id,
+        "output_index": output_index,
+        "content_index": 0,
+        "part": {"type": "output_text", "text": ""},
+    })
+
+    full_text = ""
+    for chunk in content_parts:
+        full_text += chunk
+        yield sse_event({
+            "type": "response.output_text.delta",
+            "item_id": item_id,
+            "output_index": output_index,
+            "content_index": 0,
+            "delta": chunk,
+        })
+
+    yield sse_event({
+        "type": "response.output_text.done",
+        "item_id": item_id,
+        "output_index": output_index,
+        "content_index": 0,
+        "text": full_text,
+    })
+    yield sse_event({
+        "type": "response.content_part.done",
+        "item_id": item_id,
+        "output_index": output_index,
+        "content_index": 0,
+        "part": {"type": "output_text", "text": full_text},
+    })
+    yield sse_event({
+        "type": "response.output_item.done",
+        "output_index": output_index,
+        "item": {
+            "id": item_id,
+            "object": "response.output_item",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": full_text}],
+        },
+    })
+    log.info("文本响应完成 (output_index=%d), 输出 %d 字", output_index, len(full_text))
+
+
+def emit_function_call_events(item_id_base, tool_calls, start_index=0):
+    """发送 function_call 事件，call_ids 可选"""
+    for i, tc in enumerate(tool_calls):
+        item_id = f"{item_id_base}-tc-{i}"
+        output_index = start_index + i
+
+        if isinstance(tc, dict):
+            tool_name = tc["name"]
+            args = tc.get("args", {})
+            call_id = tc.get("call_id", f"call-{item_id}")
+        else:
+            tool_name, args = tc
+            call_id = f"call-{item_id}"
+
+        args_json = json.dumps(args, ensure_ascii=False)
+
+        yield sse_event({
+            "type": "response.output_item.added",
+            "output_index": output_index,
+            "item": {
+                "id": item_id,
+                "object": "response.output_item",
+                "type": "function_call",
+                "status": "in_progress",
+                "call_id": call_id,
+                "name": tool_name,
+                "arguments": "",
+            },
+        })
+        yield sse_event({
+            "type": "response.function_call_arguments.delta",
+            "item_id": item_id,
+            "output_index": output_index,
+            "delta": args_json,
+        })
+        yield sse_event({
+            "type": "response.function_call_arguments.done",
+            "item_id": item_id,
+            "output_index": output_index,
+            "arguments": args_json,
+        })
+        yield sse_event({
+            "type": "response.output_item.done",
+            "output_index": output_index,
+            "item": {
+                "id": item_id,
+                "object": "response.output_item",
+                "type": "function_call",
+                "status": "completed",
+                "call_id": call_id,
+                "name": tool_name,
+                "arguments": args_json,
+            },
+        })
+        log.info("function_call %d: name=%s, call_id=%s", output_index, tool_name, call_id)
+
+
+@app.route("/v1/responses", methods=["POST"])
+def proxy():
+    data = request.get_json()
+    auth = request.headers.get("Authorization", "")
+
+    log.info("=" * 60)
+    log.info(">>> Codex 原始请求:")
+    log.info(json.dumps(data, ensure_ascii=False, indent=2))
+    log.info("=" * 60)
+
+    # --- 转换 messages ---
+    messages = []
+    instructions = data.get("instructions")
+    if instructions:
+        messages.append({"role": "system", "content": instructions})
+
+    for item in data.get("input", []):
+        item_type = item.get("type", "")
+
+        if item_type == "function_call":
+            # Convert to assistant message with tool_calls
+            try:
+                args = json.loads(item.get("arguments", "{}"))
+            except (json.JSONDecodeError, TypeError):
+                args = {}
+            messages.append({
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": item.get("call_id", ""),
+                    "type": "function",
+                    "function": {
+                        "name": item.get("name", ""),
+                        "arguments": json.dumps(args, ensure_ascii=False),
+                    },
+                }],
+            })
+
+        elif item_type == "function_call_output":
+            # Convert to tool role message
+            messages.append({
+                "role": "tool",
+                "tool_call_id": item.get("call_id", ""),
+                "content": item.get("output", ""),
+            })
+
+        else:
+            role = item.get("role")
+            if role == "developer":
+                role = "system"
+            content = convert_content(item.get("content"))
+            if role and content:
+                messages.append({"role": role, "content": content})
+
+    if not messages:
+        log.warning("没有解析到任何有效消息！")
+
+    payload = {
+        "model": MODEL_NAME,
+        "messages": messages,
+        "stream": True,
+    }
+
+    # --- 转换 tools ---
+    raw_tools = data.get("tools", [])
+    chat_tools = convert_tools(raw_tools)
+    if chat_tools:
+        payload["tools"] = chat_tools
+        payload["tool_choice"] = "auto"
+        log.info(">>> 转发了 %d 个 tools", len(chat_tools))
+    else:
+        log.info(">>> 没有可转发的 tools")
+
+    log.info(">>> 转发给上游 (%s):", TARGET_URL)
+    log.info(json.dumps(payload, ensure_ascii=False, indent=2))
+    log.info("=" * 60)
+
+    headers = {
+        "Authorization": auth,
+        "Content-Type": "application/json",
+    }
+
+    try:
+        resp = requests.post(TARGET_URL, json=payload, headers=headers,
+                             stream=True, timeout=(10, 120))
+    except requests.RequestException as e:
+        log.error("请求上游失败: %s", e)
+        return Response(f'data: {{"type":"error","error":"{e}"}}\n\n',
+                        content_type="text/event-stream")
+
+    if resp.status_code != 200:
+        body = resp.text[:500]
+        log.error("上游返回 %d: %s", resp.status_code, body)
+        return Response(
+            f'data: {{"type":"error","error":"upstream {resp.status_code}"}}\n\n',
+            content_type="text/event-stream",
+        )
+
+    def generate():
+        resp_id = "proxy-001"
+        item_id = "item-001"
+
+        try:
+            yield sse_event({
+                "type": "response.created",
+                "response": {
+                    "id": resp_id,
+                    "object": "response",
+                    "status": "in_progress",
+                    "model": MODEL_NAME,
+                    "output": [],
+                },
+            })
+            yield sse_event({
+                "type": "response.in_progress",
+                "response": {
+                    "id": resp_id,
+                    "object": "response",
+                    "status": "in_progress",
+                },
+            })
+
+            # 状态机
+            # "init" → "streaming_text" / "buffered_xml" / "buffered_tc"
+            state = "init"
+            full_text = ""         # 已流式发出的文本
+            content_parts = []     # buffered 模式下收集
+            tool_call_acc = {}     # {index: {id, name, arguments}}
+
+            log.info("<<< 上游 LLM 流式返回:")
+            for line in resp.iter_lines(decode_unicode=True):
+                if line:
+                    log.info("[上游] %s", line)
+
+                if not line or not line.startswith("data: "):
+                    continue
+
+                data_part = line[6:]
+                if data_part == "[DONE]":
+                    continue
+
+                try:
+                    j = json.loads(data_part)
+                    delta_obj = j["choices"][0]["delta"]
+
+                    r = delta_obj.get("reasoning_content")
+                    c = delta_obj.get("content")
+                    tc_list = delta_obj.get("tool_calls")
+
+                    if r:
+                        pass  # 推理过程不发给 Codex
+
+                    if tc_list:
+                        # 检测到结构化 tool_calls → 切换到缓冲模式
+                        if state in ("init", "streaming_text"):
+                            state = "buffered_tc"
+                            log.info(">>> 检测到结构化 tool_calls，切换缓冲模式")
+                        for tc in tc_list:
+                            idx = tc.get("index", 0)
+                            if idx not in tool_call_acc:
+                                tool_call_acc[idx] = {
+                                    "id": "",
+                                    "name": "",
+                                    "arguments": "",
+                                }
+                            acc = tool_call_acc[idx]
+                            if tc.get("id"):
+                                acc["id"] = tc["id"]
+                            func = tc.get("function", {})
+                            if func.get("name"):
+                                acc["name"] = func["name"]
+                            if func.get("arguments"):
+                                acc["arguments"] += func["arguments"]
+
+                    if c:
+                        if state == "init":
+                            # 第一次看到 content，判断走哪个分支
+                            if "<tool_calls>" in c:
+                                state = "buffered_xml"
+                                log.info(">>> 检测到 XML tool_calls，切换缓冲模式")
+                                content_parts.append(c)
+                            else:
+                                state = "streaming_text"
+                                log.info(">>> 文本流式模式")
+                                # 立即发 output_item + content_part
+                                yield sse_event({
+                                    "type": "response.output_item.added",
+                                    "output_index": 0,
+                                    "item": {
+                                        "id": item_id,
+                                        "object": "response.output_item",
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "status": "in_progress",
+                                        "content": [],
+                                    },
+                                })
+                                yield sse_event({
+                                    "type": "response.content_part.added",
+                                    "item_id": item_id,
+                                    "output_index": 0,
+                                    "content_index": 0,
+                                    "part": {"type": "output_text", "text": ""},
+                                })
+                                # 流式发出第一个 delta
+                                full_text += c
+                                yield sse_event({
+                                    "type": "response.output_text.delta",
+                                    "item_id": item_id,
+                                    "output_index": 0,
+                                    "content_index": 0,
+                                    "delta": c,
+                                })
+                        elif state == "streaming_text":
+                            # 检查新来的 chunk 是否包含 <tool_calls>
+                            if "<tool_calls>" in c:
+                                state = "buffered_xml"
+                                log.info(">>> 文本中检测到 XML tool_calls，切换缓冲模式")
+                                # 之前已流式的文本保留，XML 部分缓冲
+                                content_parts.append(c)
+                            else:
+                                full_text += c
+                                yield sse_event({
+                                    "type": "response.output_text.delta",
+                                    "item_id": item_id,
+                                    "output_index": 0,
+                                    "content_index": 0,
+                                    "delta": c,
+                                })
+                        else:
+                            # buffered 模式，只收集
+                            content_parts.append(c)
+
+                except (json.JSONDecodeError, KeyError, IndexError):
+                    pass
+
+            # --- 流结束，收尾 ---
+            log.info("<<< 上游流结束, state=%s, text=%d字, content_buf=%d块, tool_calls=%d个",
+                     state, len(full_text), len(content_parts), len(tool_call_acc))
+
+            if state == "streaming_text":
+                # 纯文本：收尾文本事件
+                yield sse_event({
+                    "type": "response.output_text.done",
+                    "item_id": item_id,
+                    "output_index": 0,
+                    "content_index": 0,
+                    "text": full_text,
+                })
+                yield sse_event({
+                    "type": "response.content_part.done",
+                    "item_id": item_id,
+                    "output_index": 0,
+                    "content_index": 0,
+                    "part": {"type": "output_text", "text": full_text},
+                })
+                yield sse_event({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "id": item_id,
+                        "object": "response.output_item",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": full_text}],
+                    },
+                })
+
+            elif state == "buffered_tc":
+                next_index = 0
+                full_content = "".join(content_parts)
+                if full_content.strip():
+                    # 先发文本
+                    yield from emit_text_response(item_id, content_parts, output_index=0)
+                    next_index = 1
+
+                if tool_call_acc:
+                    sorted_tcs = [tool_call_acc[i] for i in sorted(tool_call_acc.keys())]
+                    log.info(">>> 结构化 tool_calls: %s", [t["name"] for t in sorted_tcs])
+                    ready_tcs = []
+                    for tc in sorted_tcs:
+                        try:
+                            args = json.loads(tc["arguments"])
+                        except (json.JSONDecodeError, TypeError):
+                            args = {"_raw": tc["arguments"]}
+                        _fix_write_stdin_newline(tc["name"], args)
+                        ready_tcs.append({
+                            "name": tc["name"],
+                            "args": args,
+                            "call_id": tc.get("id"),
+                        })
+                    yield from emit_function_call_events(item_id, ready_tcs,
+                                                          start_index=next_index)
+
+            elif state == "buffered_xml":
+                # 如果是从 streaming_text 切过来的，先收尾已流式的文本
+                next_index = 0
+                if full_text:
+                    yield sse_event({
+                        "type": "response.output_text.done",
+                        "item_id": item_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "text": full_text,
+                    })
+                    yield sse_event({
+                        "type": "response.content_part.done",
+                        "item_id": item_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "part": {"type": "output_text", "text": full_text},
+                    })
+                    yield sse_event({
+                        "type": "response.output_item.done",
+                        "output_index": 0,
+                        "item": {
+                            "id": item_id,
+                            "object": "response.output_item",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": full_text}],
+                        },
+                    })
+                    next_index = 1
+
+                full_content = "".join(content_parts)
+                tc_idx = full_content.find("<tool_calls>")
+                if tc_idx > 0:
+                    text_part = full_content[:tc_idx].strip()
+                    xml_part = full_content[tc_idx:]
+                    if text_part:
+                        yield from emit_text_response(item_id + "-buf", [text_part],
+                                                      output_index=next_index)
+                        next_index += 1
+                    else:
+                        pass  # XML 前无额外文本
+                elif tc_idx == 0:
+                    xml_part = full_content
+                else:
+                    # 没找到 <tool_calls>，纯文本
+                    yield from emit_text_response(item_id + "-buf", content_parts,
+                                                  output_index=next_index)
+                    xml_part = ""
+                    next_index += 1
+
+                if xml_part:
+                    log.info(">>> XML tool_calls 降级模式")
+                    tool_calls = parse_tool_calls_xml(xml_part)
+                    for _name, _args in tool_calls:
+                        _fix_write_stdin_newline(_name, _args)
+                    if tool_calls:
+                        yield from emit_function_call_events(item_id, tool_calls,
+                                                              start_index=next_index)
+                    else:
+                        log.warning("XML 解析失败，降级为文本")
+                        yield from emit_text_response(item_id + "-buf", [xml_part],
+                                                      output_index=next_index)
+
+            elif state == "init":
+                # 上游没返回任何 content
+                log.info(">>> 上游无输出")
+
+            # response.completed
+            yield sse_event({
+                "type": "response.completed",
+                "response": {
+                    "id": resp_id,
+                    "object": "response",
+                    "status": "completed",
+                },
+            })
+
+        except GeneratorExit:
+            log.info("客户端断开连接")
+        except Exception:
+            log.exception("generate() 异常退出")
+            try:
+                yield sse_event({"type": "error", "error": "internal proxy error"})
+            except Exception:
+                pass
+
+    return Response(generate(), content_type="text/event-stream")
+
+
+if __name__ == "__main__":
+    app.run(host=_proxy.get("host", "127.0.0.1"),
+            port=_proxy.get("port", 8089),
+            debug=False, use_reloader=False)
