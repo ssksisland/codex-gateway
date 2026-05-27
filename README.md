@@ -5,14 +5,14 @@
 ## 快速开始
 
 ```bash
-# 1. 编辑配置
+# 1. 编辑配置llm
 vim config.json
 
 # 2. 启动代理
 python3 gateway
 
-# 3. 在 Codex CLI 中配置
-# codex --api-base-url http://127.0.0.1:8089/v1
+# 3. 在 config.toml 中配置
+base_url = "http://127.0.0.1:8089/v1/"
 ```
 
 ## 配置文件
