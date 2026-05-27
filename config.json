@@ -1,6 +1,6 @@
 {
     "llm": {
-        "base_url": "http://llmapi.bilibili.co/v1/chat/completions",
+        "base_url": "https://api.deepseek.com/v1/chat/completions",
         "model": "deepseek-v4-pro"
     },
     "proxy": {
